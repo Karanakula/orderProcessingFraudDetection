@@ -1,0 +1,13 @@
+{
+  "name": "notification-service",
+  "version": "1.0.0",
+  "description": "Notification Service - fans out customer emails via SNS",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "test": "echo \"no tests yet\" && exit 0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-sns": "^3.651.0"
+  }
+}

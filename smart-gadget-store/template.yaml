@@ -1,0 +1,302 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Event-Driven Order Processing System for an Online Smart Gadget Store.
+  Services communicate asynchronously via Amazon EventBridge and SQS.
+
+# ---------------------------------------------------------------------------
+# Global settings applied to every Lambda function in this template
+# ---------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        EVENT_BUS_NAME: !Ref OrderEventBus
+        ORDERS_TABLE: !Ref OrdersTable
+        INVENTORY_TABLE: !Ref InventoryTable
+        NOTIFICATION_TOPIC_ARN: !Ref NotificationTopic
+        LOG_LEVEL: INFO
+  Api:
+    TracingEnabled: true
+    Cors:
+      AllowMethods: "'POST,GET,OPTIONS'"
+      AllowHeaders: "'Content-Type,Authorization'"
+      AllowOrigin: "'*'"
+
+Parameters:
+  StageName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  NotificationEmail:
+    Type: String
+    Default: "admin@example.com"
+    Description: Email address subscribed to the notification SNS topic.
+
+Resources:
+
+  # =========================================================================
+  # 1. CUSTOM EVENT BUS (EventBridge) — the backbone of the system
+  # =========================================================================
+  OrderEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub "smart-gadget-order-bus-${StageName}"
+
+  # =========================================================================
+  # 2. DYNAMODB TABLES
+  # =========================================================================
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "Orders-${StageName}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "Inventory-${StageName}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: productId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: productId
+          KeyType: HASH
+
+  # =========================================================================
+  # 3. SNS TOPIC + EMAIL SUBSCRIPTION (customer notifications)
+  # =========================================================================
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "order-notifications-${StageName}"
+
+  NotificationEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # =========================================================================
+  # 4. SQS DEAD-LETTER QUEUES (one per async consumer) + main retry queues
+  # =========================================================================
+  PaymentDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "payment-dlq-${StageName}"
+      MessageRetentionPeriod: 1209600   # 14 days
+
+  InventoryDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "inventory-dlq-${StageName}"
+      MessageRetentionPeriod: 1209600
+
+  NotificationDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "notification-dlq-${StageName}"
+      MessageRetentionPeriod: 1209600
+
+  # =========================================================================
+  # 5. ORDER SERVICE — synchronous API behind API Gateway
+  # =========================================================================
+  OrderServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "order-service-${StageName}"
+      CodeUri: order-service/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref OrderEventBus
+      Events:
+        CreateOrder:
+          Type: Api
+          Properties:
+            Path: /orders
+            Method: POST
+        GetOrder:
+          Type: Api
+          Properties:
+            Path: /orders/{orderId}
+            Method: GET
+
+  # =========================================================================
+  # 6. PAYMENT SERVICE — triggered asynchronously by EventBridge
+  # =========================================================================
+  PaymentServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "payment-service-${StageName}"
+      CodeUri: payment-service/
+      Handler: index.handler
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt PaymentDLQ.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref OrderEventBus
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt PaymentDLQ.QueueName
+      Events:
+        OrderCreatedRule:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref OrderEventBus
+            Pattern:
+              source:
+                - "order.service"
+              detail-type:
+                - "OrderCreated"
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+              MaximumEventAgeInSeconds: 3600
+
+  # =========================================================================
+  # 7. INVENTORY SERVICE — reserves stock after a successful payment
+  # =========================================================================
+  InventoryServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "inventory-service-${StageName}"
+      CodeUri: inventory-service/
+      Handler: index.handler
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt InventoryDLQ.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref InventoryTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref OrderEventBus
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt InventoryDLQ.QueueName
+      Events:
+        PaymentProcessedRule:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref OrderEventBus
+            Pattern:
+              source:
+                - "payment.service"
+              detail-type:
+                - "PaymentProcessed"
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+              MaximumEventAgeInSeconds: 3600
+
+  # =========================================================================
+  # 8. NOTIFICATION SERVICE — fans out customer emails through SNS
+  # =========================================================================
+  NotificationServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "notification-service-${StageName}"
+      CodeUri: notification-service/
+      Handler: index.handler
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt NotificationDLQ.Arn
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt NotificationTopic.TopicName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt NotificationDLQ.QueueName
+      Events:
+        NotifyOnAllOrderEvents:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref OrderEventBus
+            Pattern:
+              source:
+                - "order.service"
+                - "payment.service"
+                - "inventory.service"
+              detail-type:
+                - "OrderCreated"
+                - "PaymentProcessed"
+                - "PaymentFailed"
+                - "InventoryReserved"
+                - "InventoryFailed"
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+              MaximumEventAgeInSeconds: 3600
+
+  # =========================================================================
+  # 9. CLOUDWATCH ALARMS (operational monitoring)
+  # =========================================================================
+  PaymentDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "PaymentDLQ-Messages-${StageName}"
+      AlarmDescription: "Triggers when messages land in the payment DLQ"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt PaymentDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref NotificationTopic
+
+  OrderServiceErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "OrderService-Errors-${StageName}"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref OrderServiceFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref NotificationTopic
+
+# ---------------------------------------------------------------------------
+# Stack outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL for the Order API
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+  EventBusName:
+    Description: Name of the custom EventBridge bus
+    Value: !Ref OrderEventBus
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  InventoryTableName:
+    Value: !Ref InventoryTable
+  NotificationTopicArn:
+    Value: !Ref NotificationTopic

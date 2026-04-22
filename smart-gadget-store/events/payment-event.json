@@ -1,0 +1,21 @@
+{
+  "version": "0",
+  "id": "test-1",
+  "detail-type": "OrderCreated",
+  "source": "order.service",
+  "account": "123456789012",
+  "time": "2026-04-21T10:00:00Z",
+  "region": "us-east-1",
+  "resources": [],
+  "detail": {
+    "orderId": "test-order-001",
+    "customerId": "cust-123",
+    "paymentMethod": "CARD",
+    "totalAmount": 378.99,
+    "status": "PENDING",
+    "items": [
+      { "productId": "gadget-001", "name": "Smart Watch", "price": 199.99, "quantity": 1 },
+      { "productId": "gadget-002", "name": "Wireless Earbuds", "price": 89.50, "quantity": 2 }
+    ]
+  }
+}

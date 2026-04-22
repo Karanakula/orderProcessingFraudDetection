@@ -1,0 +1,61 @@
+version: 0.2
+
+# ---------------------------------------------------------------------------
+# AWS CodeBuild buildspec for the Smart Gadget Store.
+#
+# Pipeline stages:
+#   install -> Node + SAM CLI
+#   pre_build -> per-service npm install
+#   build    -> sam build
+#   post_build (deploy) -> sam deploy in non-interactive mode
+# ---------------------------------------------------------------------------
+
+env:
+  variables:
+    STAGE: "dev"
+    AWS_REGION: "us-east-1"
+    STACK_NAME: "smart-gadget-store-dev"
+    ARTIFACT_BUCKET: "smart-gadget-sam-artifacts"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 20
+      python: 3.11
+    commands:
+      - echo "Installing AWS SAM CLI..."
+      - pip install --upgrade aws-sam-cli
+      - sam --version
+      - node --version
+
+  pre_build:
+    commands:
+      - echo "Installing dependencies for every Lambda service..."
+      - (cd order-service        && npm ci --omit=dev)
+      - (cd payment-service      && npm ci --omit=dev)
+      - (cd inventory-service    && npm ci --omit=dev)
+      - (cd notification-service && npm ci --omit=dev)
+
+  build:
+    commands:
+      - echo "Running sam build..."
+      - sam build --use-container=false
+
+  post_build:
+    commands:
+      - echo "Deploying with sam deploy..."
+      - |
+        sam deploy \
+          --stack-name "$STACK_NAME" \
+          --s3-bucket "$ARTIFACT_BUCKET" \
+          --region "$AWS_REGION" \
+          --capabilities CAPABILITY_IAM \
+          --no-confirm-changeset \
+          --no-fail-on-empty-changeset \
+          --parameter-overrides StageName="$STAGE" NotificationEmail="$NOTIFICATION_EMAIL"
+
+artifacts:
+  files:
+    - template.yaml
+    - .aws-sam/**/*
+  discard-paths: no

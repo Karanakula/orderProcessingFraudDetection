@@ -1,0 +1,10 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "smart-gadget-store-dev"
+s3_prefix = "smart-gadget-store"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+fail_on_empty_changeset = false
+parameter_overrides = "StageName=\"dev\" NotificationEmail=\"admin@example.com\""

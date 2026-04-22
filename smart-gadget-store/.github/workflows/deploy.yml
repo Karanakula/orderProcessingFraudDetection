@@ -1,0 +1,67 @@
+name: Deploy Smart Gadget Store
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Deployment stage (dev/staging/prod)"
+        required: true
+        default: "dev"
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: smart-gadget-store
+  ARTIFACT_BUCKET: smart-gadget-sam-artifacts
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: smart-gadget-store
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python (for SAM CLI)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install AWS SAM CLI
+        run: pip install --upgrade aws-sam-cli
+
+      - name: Install dependencies for each service
+        run: |
+          for svc in order-service payment-service inventory-service notification-service; do
+            (cd "$svc" && npm ci --omit=dev)
+          done
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: SAM Build
+        run: sam build
+
+      - name: SAM Deploy
+        run: |
+          STAGE="${{ github.event.inputs.stage || 'dev' }}"
+          sam deploy \
+            --stack-name "${STACK_NAME}-${STAGE}" \
+            --s3-bucket "${ARTIFACT_BUCKET}" \
+            --region "${AWS_REGION}" \
+            --capabilities CAPABILITY_IAM \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides StageName="${STAGE}" NotificationEmail="${{ secrets.NOTIFICATION_EMAIL }}"
